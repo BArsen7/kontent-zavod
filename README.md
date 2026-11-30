@@ -1,7 +1,7 @@
 # Autopilot Content: Автопилот для ведения соцсетей
 
 ![Python](https://img.shields.io/badge/Python-3.11-blue)
-![FastAPI](https://img.shields.io/badge/FastAPI-0.100+-green)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.115-green)
 ![VK API](https://img.shields.io/badge/VK_API-Latest-blue)
 ![License](https://img.shields.io/badge/License-MIT-yellow)
 
@@ -902,7 +902,7 @@ autopilot-content/
 ├── app.py                      # FastAPI: lifespan, веб-роуты, API, аутентификация, админ-панель
 ├── config.py                   # Settings (pydantic-settings), чтение .env
 ├── database.py                 # Engine, SessionLocal, init_db() + лёгкие миграции схемы
-├── models.py                   # SQLAlchemy-модели (10 таблиц: users, sessions, system_settings и др.)
+├── models.py                   # SQLAlchemy-модели (17 таблиц: users, sessions, posts, post_images, tariff_plans, community_generation_contexts и др.)
 ├── vk_errors.py                # VK API: сессия (5.199), расшифровка ошибок, retry, group_id
 ├── requirements.txt            # Зависимости Python
 ├── .env.example                # Шаблон переменных окружения
@@ -915,26 +915,27 @@ autopilot-content/
 │   └── vk_bot.py
 │
 ├── generators/                 # Модуль генерации контента
-│   ├── text_generator.py       # Текст: Ollama (/api/generate), GigaChat
-│   └── image_generator.py      # Изображения: Kandinsky (GigaChat Image API)
+│   ├── text_generator.py       # Текст: Ollama (/api/generate), GigaChat, Cloud
+│   └── image_generator.py      # Изображения: GigaChat Image API (function_call → files/{id}/content)
 │
 ├── managers/                   # Мастер-бот
 │   └── community_manager.py    # CommunityManager: мульти-сообщества, LongPoll
 │
 ├── publishers/                 # Модуль публикации
 │   ├── base_publisher.py       # Абстрактный базовый паблишер
-│   └── vk_publisher.py         # Публикация ВКонтакте (текст + изображение)
+│   └── vk_publisher.py         # Публикация ВКонтакте (фото_wall + wall.post)
 │
 ├── services/                   # Бизнес-логика
+│   ├── ai_config.py            # Unified AI config: cached provider/temperature из БД (TTL 60с)
 │   ├── content_service.py      # generate_weekly_pack(): пак постов (week/two_weeks/month)
-│   ├── content_manager_service.py  # Чат с ИИ, планы, автообновление
-│   ├── context_strategy_service.py # Контекст/стратегия сообщества для промптов
-│   ├── gigachat_client.py      # GigaChatClient: OAuth-токен (кэш), chat/completions, images/generations
+│   ├── content_manager_service.py  # Чат с ИИ, планы, автообновление, кнопки, план check
+│   ├── context_strategy_service.py # AI-анализ контекста/стратегии → rubrics, content_pillars
+│   ├── gigachat_client.py      # GigaChatClient: OAuth-токен (кэш), chat/completions, images
 │   ├── image_search_service.py # Поиск картинок: SerpApi (httpx) / mock-режим picsum.photos
-│   ├── onboarding_service.py   # Онбординг новых пользователей (мастер первого запуска)
-│   ├── scheduler.py            # APScheduler: check_and_publish() каждые 30 мин (+пропуск заблокированных)
+│   ├── onboarding_service.py   # Онбординг новых пользователей (AI-консьерж, кнопки, TTL)
+│   ├── scheduler.py            # APScheduler: check_and_publish() каждые 30 мин (+пропуск blocked)
 │   ├── tariff_service.py       # Тарифные планы: лимиты, политика изображений, assign_images_to_post
-│   └── vk_analytics_service.py # Сбор статистики постов VK (PostStats)
+│   └── vk_analytics_service.py # Сбор статистики VK: wall.get, ER-расчёт, top-performers
 │
 ├── scripts/                    # CLI-скрипты
 │   ├── generate_post.py        # Генерация одиночного поста
@@ -971,12 +972,15 @@ autopilot-content/
 | `app.py` | Точка входа FastAPI: lifespan (init_db, CommunityManager, scheduler), роуты (включая `/admin*`), сессии в БД, bcrypt, защита `get_current_user`/`require_auth`/`get_current_admin`, раздача `/static` |
 | `config.py` | Класс Settings: db_path, ollama_url, gigachat_client_id/secret (+fallback key/secret), scope, text/image model, base_url, verify_ssl, vk_token/group_id, tg_*, log_level (`extra="ignore"`) |
 | `database.py` | SQLite engine (`check_same_thread=False`), SessionLocal, get_db(), init_db() + безопасные ALTER TABLE миграции (`users.is_admin/is_blocked/blocked_reason/blocked_at`, `user_communities.is_blocked/blocked_reason`, таблица `system_settings`) |
-| `models.py` | User, Session, UserCommunity, PlatformAccount, ContentPlan, Post, PostStats, ContentPlanPeriod, ChatMessage, SystemSetting |
+| `models.py` | User, Session, UserCommunity, PlatformAccount, ContentPlan, Post, PostImage, PostStats, ContentPlanPeriod, ChatMessage, SystemSetting, CommunityContext, HistoricalPost, MarketingStrategy, TariffPlan, CommunityGenerationContext |
 | `vk_errors.py` | create_vk_session (VK_API_VERSION=5.199), describe_api_error, with_retry, positive_group_id/owner_id_for_group, format_photo_attachment |
 | `generators/text_generator.py` | generate_text_ollama (qwen2.5:14b), generate_text_gigachat (через GigaChatClient), generate_text (диспетчер провайдеров: SystemSetting → .env) |
-| `generators/image_generator.py` | generate_kandinsky: облачная генерация через GigaChat Image API (url/b64_json → data/media/) либо локальная модель через Ollama |
-| `services/gigachat_client.py` | GigaChatClient (синглтон get_gigachat_client): POST /oauth (Basic auth + RqUID, кэш токена, буфер 60 с, синхронная блокировка threading.Lock, повтор при 401), POST /chat/completions, POST /images/generations, is_gigachat_configured(); логирование полных ответов Sber для отладки |
-| `publishers/vk_publisher.py` | VKPublisher: walls.post с загрузкой фото через docs.getMessagesUploadServer |
+| `generators/image_generator.py` | generate_image: GigaChat Image API (function_call → files/{id}/content, сохраняет в data/media/) |
+| `services/ai_config.py` | Unified AI config: get_ai_settings() с кэшем (TTL 60с), get_ai_provider(), get_image_provider(), get_generation_temperature() |
+| `services/gigachat_client.py` | GigaChatClient (синглтон get_gigachat_client): POST /oauth (Basic auth + RqUID, кэш токена, буфер 60 с, синхронная блокировка threading.Lock, повтор при 401), POST /chat/completions, POST /images/generations, is_gigachat_configured() |
+| `publishers/vk_publisher.py` | VKPublisher: upload_photo (photo_wall album upload через VkUpload), publish (wall.post + photo attachment) |
+| `services/vk_analytics_service.py` | import_history (wall.get), update_metrics_for_published_posts (wall.getById), refresh_top_performers (ER-расчёт) |
+| `services/context_strategy_service.py` | build_community_context (LLM анализ → CommunityContext), generate_marketing_strategy (rubrics, content_pillars → MarketingStrategy) |
 | `managers/community_manager.py` | CommunityManager + CommunityAccount: register/unregister, publish_to_community, LongPoll-потоки, команды бота |
 | `services/content_service.py` | generate_weekly_pack(niche, db, period_type): план + пак постов по типам (PACK_PERIODS) |
 | `services/content_manager_service.py` | Периоды, чат-история, generate_ai_response, генерация/обновление плана, check_expiring |
@@ -984,7 +988,7 @@ autopilot-content/
 | `bots/vk_bot.py` | Legacy-бот для одного сообщества (не активен) |
 | `scripts/*.py` | CLI-утилиты для ручного управления (generate_post, generate_weekly, publish_pending, make_admin, setup_db) |
 | `web/static/styles.css` | Все утилитарные CSS-классы интерфейса (flex/grid/отступы/цвета/responsive) — без внешних CDN |
-| `web/templates/*.html` | Семь страниц интерфейса: главная, логин, контент-менеджер, 4 страницы админки |
+| `web/templates/*.html` | 11 страниц интерфейса: главная, логин, онбординг, контент-менеджер, account_blocked, no_admin_access, 5 страниц админки |
 
 ---
 

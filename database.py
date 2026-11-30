@@ -1,10 +1,12 @@
 from pathlib import Path
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker, declarative_base
 
 from config import settings
+import logging
 
+logger = logging.getLogger(__name__)
 
 # Создаем директорию для базы данных, если она не существует
 db_path = Path(settings.db_path)
@@ -12,11 +14,26 @@ if not db_path.parent.exists():
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
 # Создаем движок SQLAlchemy для SQLite
+# FIX: added timeout=30 и pool_pre_ping=True для лучшей конкурентности
+# SQLite не поддерживает параллельные записи — timeout предотвращает
+# мгновенные ошибки "database is locked", а WAL-режим (ниже) позволяет
+# читателям и писателю работать параллельно
 engine = create_engine(
     settings.sync_database_url,
-    connect_args={"check_same_thread": False},
+    connect_args={"check_same_thread": False, "timeout": 30},
     echo=False,
+    pool_pre_ping=True,
 )
+
+# FIX: включаем WAL-режим для лучшей конкурентности при записи.
+# SQLite по умолчанию блокирует запись на время транзакции — WAL
+# позволяет нескольким читателям и одному писателю работать параллельно.
+try:
+    with engine.connect() as conn:
+        conn.execute(text("PRAGMA journal_mode=WAL"))
+        conn.commit()
+except Exception as e:
+    logger.warning(f"Не удалось включить WAL-режим SQLite: {e}")
 
 # Сессия для работы с базой данных
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)

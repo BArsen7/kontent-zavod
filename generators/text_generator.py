@@ -3,6 +3,8 @@ import requests
 
 from config import settings
 from services.gigachat_client import is_gigachat_configured
+# FIX: используем единый сервис AI-настроек вместо дублирующейся логики
+from services.ai_config import get_ai_settings, get_ai_provider, get_generation_temperature
 
 logger = logging.getLogger(__name__)
 
@@ -215,38 +217,10 @@ def generate_text_cloud(
 
 
 def _load_dynamic_ai_config():
-    """Читает настройки AI из SystemSetting напрямую из БД (без импорта app.py)."""
-    try:
-        from database import SessionLocal, init_db
-        from models import SystemSetting
-
-        db = SessionLocal()
-        try:
-            rows = db.query(SystemSetting).all()
-            return {r.key: r.value for r in rows}
-        except Exception as e:  # noqa: BLE001
-            # FIX: «no such table: system_settings» в старой/битой БД — раньше
-            # ошибка молча глоталась ниже и провайдер из админ-панели
-            # (например, gigachat) игнорировался: генерация деградировала до
-            # локальной Ollama. Пытаемся один раз выполнить миграции и повторить.
-            logger.warning(
-                f"Не удалось прочитать SystemSetting ({type(e).__name__}: {e}) — "
-                "пробую выполнить миграции БД и повторить чтение настроек"
-            )
-            db.rollback()
-            try:
-                init_db()
-                rows = db.query(SystemSetting).all()
-                return {r.key: r.value for r in rows}
-            except Exception as e2:  # noqa: BLE001
-                logger.error(f"Повторное чтение SystemSetting не удалось: {e2}")
-                db.rollback()
-                return None
-        finally:
-            db.close()
-    except Exception as e:
-        logger.warning(f"Не удалось подключиться к БД для чтения SystemSetting: {e}")
-        return None
+    """FIX: удалена дублирующаяся логика — теперь используется
+    services.ai_config.get_ai_settings(). Оставлена для обратной
+    совместимости, но вызывает unified-функцию."""
+    return get_ai_settings()
 
 
 def generate_text(
@@ -256,6 +230,11 @@ def generate_text(
 ) -> str:
     """
     Переключатель провайдеров генерации текста.
+
+    FIX: теперь использует unified AI config (services/ai_config.py),
+    который кэширует настройки и исключает дублирование логики в
+    text_generator.py, image_generator.py, content_service.py,
+    content_manager_service.py.
 
     Приоритет выбора:
     1. Таблица SystemSetting (ключ ai_provider) — настраивается в админ-панели:
@@ -274,33 +253,27 @@ def generate_text(
     Returns:
         Сгенерированный текст.
     """
-    cfg = _load_dynamic_ai_config() or {}
-    provider = (cfg.get("ai_provider") or "").strip().lower()
-
-    try:
-        temp = float(cfg.get("generation_temperature", "0.7"))
-    except ValueError:
-        temp = 0.7
+    # FIX: используем unified AI config
+    provider = get_ai_provider()
+    temp = get_generation_temperature()
 
     if provider == "cloud":
-        logger.info("Используется облачная генерация (настройка из админ-панели)")
+        logger.info("Используется облачная генерация (унифицированная AI-конфигурация)")
         return generate_text_cloud(
             prompt,
             system_prompt,
-            base_url=cfg.get("cloud_api_base_url", ""),
-            api_key=cfg.get("cloud_api_key", ""),
-            model=cfg.get("cloud_text_model", ""),
+            base_url=get_ai_settings().get("cloud_api_base_url", ""),
+            api_key=get_ai_settings().get("cloud_api_key", ""),
+            model=get_ai_settings().get("cloud_text_model", ""),
             temperature=temp,
         )
 
     if provider == "gigachat":
-        # Полноценная интеграция GigaChat Premium: имя модели можно переопределить
-        # из админки (ключ gigachat_text_model), иначе берётся из config.py
-        logger.info("Используется облачная генерация (GigaChat Premium)")
+        logger.info("Используется облачная генерация (GigaChat Premium, унифицированная)")
         from services.gigachat_client import get_gigachat_client
 
         client = get_gigachat_client()
-        gc_model = (cfg.get("gigachat_text_model") or "").strip() or None
+        gc_model = (get_ai_settings().get("gigachat_text_model") or "").strip() or None
         return client.generate_text(
             prompt=prompt,
             system_prompt=system_prompt,
@@ -309,15 +282,15 @@ def generate_text(
         )
 
     if provider == "ollama":
-        logger.info("Используется локальная генерация (Ollama, настройка из админ-панели)")
+        logger.info("Используется локальная генерация (Ollama, унифицированная)")
         return generate_text_ollama(prompt, system_prompt)
 
-    # ai_provider не настроен в БД: fallback на настройки из .env
+    # fallback на .env
     if not use_local and is_gigachat_configured():
         logger.info("Используется облачная генерация (GigaChat, креды из .env)")
         return generate_text_gigachat(prompt, system_prompt, temperature=temp)
 
-    # Обратная совместимость: поведение до появления SystemSetting
+    # Обратная совместимость
     if use_local:
         logger.info("Используется локальная генерация (Ollama)")
         return generate_text_ollama(prompt, system_prompt)

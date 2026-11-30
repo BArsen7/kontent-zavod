@@ -44,9 +44,11 @@ class Settings(BaseSettings):
     # (обратите внимание на порт 9443).
     gigachat_oauth_url: str = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
     # Проверка SSL-сертификата при запросах к GigaChat API.
-    # По умолчанию False: сертификаты Sber — нестандартная цепочка, и на Linux
-    # (в т.ч. Fedora) requests падает с CERTIFICATE_VERIFY_FAILED.
-    # В продакшене можно включить GIGACHAT_VERIFY_SSL=true.
+    # По умолчанию False: сертификаты Sber — самоподписанные, их цепочка
+    # отсутствует в стандартных доверенных CA-хранилищах Linux (Fedora/Armbian).
+    # Для production: укажите путь к CA-бандлу или включите проверку:
+    #   GIGACHAT_VERIFY_SSL=true
+    # тогда uvicorn/requests будут использовать системное хранилище CA.
     gigachat_verify_ssl: bool = False
 
     @property

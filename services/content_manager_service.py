@@ -14,6 +14,7 @@ from models import (
     MarketingStrategy,
     PlatformAccount,
     Post,
+    PostImage,
     UserCommunity,
 )
 from generators.text_generator import generate_text
@@ -1108,7 +1109,11 @@ def generate_content_plan_from_chat(
     posts_per_week: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Генерирует контент-план на основе истории чата.
+    Генерирует контент-план на основе истории чата (двухэтапный подход).
+
+    Этап 1 — извлечение тем: LLM создаёт JSON-массив тем из диалога.
+    Этап 2 — для каждой темы генерируется полноценный текст и изображение,
+    посты сохраняются в БД как Post + PostImage.
 
     Args:
         db: Сессия базы данных
@@ -1118,25 +1123,33 @@ def generate_content_plan_from_chat(
             Если None — используется хардкод по period.period_type.
 
     Returns:
-        List[Dict]: Список созданных постов
+        List[Dict]: Список созданных постов (id, type, topic, text, image_url).
     """
     period = db.query(ContentPlanPeriod).filter(
         ContentPlanPeriod.id == period_id
     ).first()
-    
+
     if not period:
         raise ValueError("Период контент-плана не найден")
 
-    # FIX (контекст генерации): проверяем CommunityGenerationContext сообщества.
+    # Получаем сообщество и контекст генерации
     community = _period_user_community(db, period)
+    logger.info(
+        f"[content_plan_gen] period_id={period_id}, community={community.id if community else None}, "
+        f"community_info='{(period.community_info or '')[:80]}...'"
+    )
     gen_ctx: Optional[CommunityGenerationContext] = None
     if community is not None:
         gen_ctx = db.query(CommunityGenerationContext).filter(
             CommunityGenerationContext.user_community_id == community.id
         ).first()
+        logger.info(
+            f"[content_plan_gen] gen_ctx found={gen_ctx is not None}, "
+            f"is_configured={gen_ctx.is_configured if gen_ctx else None}, "
+            f"goal={((gen_ctx.goal or '')[:50] + '...') if gen_ctx and gen_ctx.goal else 'None'}"
+        )
 
-    # Если сообщество ещё не настроено (первый диалог) — первый ответ ИИ
-    # должен быть строго структурированным вопросом о настройке, а не планом.
+    # Если сообщество ещё не настроено — возвращаем вопрос настройки
     if gen_ctx is not None and not gen_ctx.is_configured:
         add_chat_message(db, period_id, "assistant", CONTEXT_SETUP_QUESTION)
         logger.info(
@@ -1144,22 +1157,18 @@ def generate_content_plan_from_chat(
             "возвращён структурированный вопрос настройки"
         )
         return [{"setup_required": True, "question": CONTEXT_SETUP_QUESTION}]
-    
+
     # Получаем историю чата для контекста
     chat_history = get_chat_history(db, period_id)
     chat_context = "\n".join([f"{msg.role}: {msg.content}" for msg in chat_history])
 
-    # Определяем количество постов.
-    # Если пользователь указал posts_per_week через мастер — используем его.
-    # Иначе — хардкод по period.period_type (обратная совместимость).
+    # --- Определяем количество постов ---
     if posts_per_week is not None and posts_per_week > 0:
-        # Сколько недель в периоде (извлекаем actual days из custom_NN или периода)
         days = (period.end_date - period.start_date).days + 1
         weeks = max(1, math.ceil(days / 7))
         num_posts = posts_per_week * weeks
         post_types = _build_post_types(posts_per_week, num_posts)
     elif period.period_type.startswith("custom_"):
-        # Произвольный период: извлекаем days из period_type
         try:
             custom_days = int(period.period_type.split("_")[1])
         except (IndexError, ValueError):
@@ -1179,71 +1188,107 @@ def generate_content_plan_from_chat(
     else:
         num_posts = 7
         post_types = ["benefit"] * 3 + ["engagement"] * 2 + ["entertainment"] * 1 + ["sales"] * 1
-    
-    # Генерируем темы для постов через ИИ
-    prompt = f"""На основе следующего диалога с пользователем, предложи {num_posts} тем для постов.
-    
-Диалог:
-{chat_context}
 
-Предложи конкретные темы для каждого типа поста:
-- Польза (benefit): практические советы, лайфхаки
-- Вовлечение (engagement): вопросы, опросы
-- Развлечение (entertainment): забавные истории, мемы
-- Продажа (sales): мягкие предложения товара/услуги
+    # --- Формируем блок данных о сообществе ---
+    # (аналогично build_context_block, но без HTML-разметки)
+    community_data = ""
+    if gen_ctx is not None and gen_ctx.is_configured and community is not None:
+        group_name = community.group_name or "сообщество"
+        community_data = (
+            f"<COMMUNITY_DATA>\n"
+            f"Сообщество: {group_name}\n"
+            f"Цель: {gen_ctx.goal or 'не указана'}\n"
+            f"Специфика: {gen_ctx.community_specifics or 'не указана'}\n"
+            f"Целевая аудитория: {gen_ctx.target_audience or 'не указана'}\n"
+            f"Что уже работает: {gen_ctx.current_state_and_what_works or 'не указано'}\n"
+            f"</COMMUNITY_DATA>"
+        )
 
-Верни ответ в формате JSON массива объектов:
+    # =============================================
+    # ЭТАП 1: Извлекаем темы из чата (один JSON-список)
+    # =============================================
+    logger.info(f"[content_plan_gen] Этап 1: извлечение {num_posts} тем из чата (period_id={period_id})")
+
+    topics_prompt = f"""{community_data}
+
+На основе диалога создай список из {num_posts} тем для постов.
+
+Типы постов и их пропорции:
+• Польза (benefit): практические советы, лайфхаки, инструкции
+• Вовлечение (engagement): вопросы к аудитории, опросы, обсуждение
+• Развлечение (entertainment): забавные истории, мемы, юмор
+• Продажа (sales): мягкие предложения товара/услуги
+
+Каждая тема должна быть КОНКРЕТНОЙ и привязана к сообществу:
+• type — тип поста: "benefit", "engagement", "entertainment" или "sales"
+• topic — конкретная тема поста (без общих фраз)
+• description — краткое описание, о чём должен быть пост
+
+Верни ТОЛЬКО JSON массив без дополнительного текста:
 [
-    {{"type": "benefit", "topic": "Тема поста", "description": "Краткое описание"}},
+    {{"type": "benefit", "topic": "5 способов использовать формочки для печенья", "description": "Полезный пост с практическими советами"}},
     ...
 ]"""
-    
-    try:
-        from generators.text_generator import generate_text
-        import json
-        
-        # FIX (внедрение контекста): данные CommunityGenerationContext
-        # (is_configured == True) добавляются в системный промпт LLM
-        # как блок <CONTEXT>...</CONTEXT>.
-        plan_system_prompt = (
-            "Ты эксперт по контент-маркетингу. Верни ТОЛЬКО JSON без дополнительного текста."
-        )
-        context_block = build_context_block(db, period)
-        if context_block:
-            plan_system_prompt = f"{plan_system_prompt}\n\n{context_block}"
 
+    if chat_context.strip():
+        topics_prompt += f"\n\nДиалог с пользователем:\n{chat_context}"
+
+    plan_system_prompt = (
+        "Ты эксперт по контент-маркетингу. Верни ТОЛЬКО JSON без дополнительного текста."
+    )
+    if community_data:
+        plan_system_prompt += f"\n\n{community_data}"
+
+    post_topics: List[Dict[str, str]] = []
+    try:
+        import json as _json
         ai_response = generate_text(
-            prompt=prompt,
+            prompt=topics_prompt,
             system_prompt=plan_system_prompt,
             use_local=_default_use_local(db),
         )
-        
-        # Парсим JSON ответ
-        # Очищаем ответ от возможных лишних символов
-        clean_response = ai_response.strip()
-        if clean_response.startswith("```json"):
-            clean_response = clean_response[7:]
-        if clean_response.endswith("```"):
-            clean_response = clean_response[:-3]
-        clean_response = clean_response.strip()
-        
-        post_topics = json.loads(clean_response)
-        
+
+        # Очищаем ответ от markdown-обёрток
+        clean = ai_response.strip()
+        if clean.startswith("```json"):
+            clean = clean[7:]
+        if clean.endswith("```"):
+            clean = clean[:-3]
+        clean = clean.strip()
+
+        parsed = _json.loads(clean)
+
+        # Нормализация: LLM может вернуть один объект вместо списка
+        if parsed is None:
+            parsed = []
+        if isinstance(parsed, dict):
+            parsed = [parsed] if parsed else []
+
+        if isinstance(parsed, list):
+            for item in parsed:
+                if isinstance(item, dict) and "type" in item and "topic" in item:
+                    post_topics.append(item)
+
     except Exception as e:
-        logger.error(f"Ошибка парсинга JSON от ИИ: {e}")
-        # Используем дефолтные темы если не удалось получить от ИИ
-        post_topics = []
-        for i, ptype in enumerate(post_types[:num_posts]):
-            post_topics.append({
-                "type": ptype,
-                "topic": f"Тема {i+1} ({ptype})",
-                "description": f"Описание для поста типа {ptype}"
-            })
-    
-    # Гибридная картинка (тарификация): план генерируется синхронно из
-    # threadpool-роута FastAPI, поэтому сетевые вызовы поиска здесь допустимы.
-    # Если у пользователя нет тарифа или тариф не разрешает картинки —
-    # посты остаются без изображений (обратная совместимость сохранена).
+        logger.error(f"Ошибка на этапе извлечения тем: {e}")
+
+    # Заполняем недостающие темы дефолтными значениями
+    while len(post_topics) < num_posts:
+        idx = len(post_topics)
+        ptype = post_types[idx % len(post_types)]
+        post_topics.append({
+            "type": ptype,
+            "topic": f"Тема {idx+1} ({ptype})",
+            "description": f"Описание для поста типа {ptype} (сгенерировано по умолчанию)"
+        })
+    post_topics = post_topics[:num_posts]
+
+    logger.info(f"[content_plan_gen] Извлечено {len(post_topics)} тем. Этап 2: генерация постов.")
+
+    # =============================================
+    # ЭТАП 2: Для каждой темы генерируем ПОЛНОЦЕННЫЙ ПОСТ
+    # =============================================
+    # Определяем тариф для генерации картинок
     tariff_plan = None
     try:
         from models import User
@@ -1252,86 +1297,158 @@ def generate_content_plan_from_chat(
         plan_user = db.query(User).filter(User.id == period.user_id).first()
         if plan_user is not None:
             tariff_plan = get_user_tariff(db, plan_user)
-    except Exception as e:  # noqa: BLE001 — диагностика тарифа не должна ломать план
+    except Exception as e:  # noqa: BLE001
         logger.warning("Не удалось определить тариф пользователя: %s", e)
 
-    web_search_enabled = False
-    max_imgs = 0
-    allowed_sources = set()
+    img_generation_enabled = False
+    img_max = 0
     if tariff_plan is not None and getattr(tariff_plan, "allows_images", False):
-        max_imgs = int(tariff_plan.max_images_per_post or 0)
-        from services.tariff_service import parse_allowed_sources
+        img_max = int(tariff_plan.max_images_per_post or 0)
+        img_generation_enabled = img_max > 0
 
-        allowed_sources = set(parse_allowed_sources(tariff_plan))
-        if gen_ctx is not None and gen_ctx.image_source_preferences:
-            try:
-                prefs = {str(s) for s in json.loads(gen_ctx.image_source_preferences)}
-                if prefs:
-                    allowed_sources &= prefs  # предпочтения сообщества сужают разрешения
-            except (ValueError, TypeError):
-                pass
-        web_search_enabled = bool(max_imgs > 0 and "web_search" in allowed_sources)
-
+    # Запрос для поиска картинок
     search_query = ""
     if community is not None:
         search_query = (community.group_name or "").strip()
     if not search_query:
         search_query = (period.community_info or "").strip() or "контент для сообщества"
 
-    # Создаём посты в БД
-    created_posts = []
+    created_posts: List[Dict[str, Any]] = []
     now = datetime.now()
 
-    for i, topic_data in enumerate(post_topics[:num_posts]):
+    for i, topic_data in enumerate(post_topics):
+        ptype = topic_data.get("type", "benefit")
+        topic = topic_data.get("topic", "Без темы")[:255]
+        description = topic_data.get("description", "")
+
+        # --- Генерация текста поста ---
+        text_prompt = f"""Напиши полноценный пост для ВКонтакте.
+
+ТИП ПОСТА: {ptype}
+ТЕМА: {topic}
+ОПИСАНИЕ: {description}
+
+{community_data}
+
+ТРЕБОВАНИЯ К ПОСТУ:
+- Пиши от имени сообщества (от первого лица "мы", "наш")
+- Пост должен быть ЕСТЕСТВЕННЫМ, живым, без канцеляризмов
+- Используй абзацы для разделения текста
+- Добавь 3-5 уместных хештегов в конце
+- Не используй HTML-теги
+- Для engagement-постов обязательно задай вопрос аудитории
+- Для benefit-постов дай конкретные, применимые советы
+- Для sales-постов — мягкое предложение, без агрессивных продаж
+
+Верни ТОЛЬКО текст поста без дополнительных комментариев."""
+
+        text_system_prompt = (
+            "Ты — опытный SMM-специалист и копирайтер для ВКонтакте. "
+            "Ты пишешь живые, вовлекающие посты, которые набирают лайки и репосты. "
+            "Верни ТОЛЬКО текст поста, без заголовков и комментариев."
+        )
+        if community_data:
+            text_system_prompt += f"\n\n{community_data}"
+
+        post_text = None
+        try:
+            ai_text = generate_text(
+                prompt=text_prompt,
+                system_prompt=text_system_prompt,
+                use_local=_default_use_local(db),
+            )
+
+            # Очищаем от markdown-обёрток
+            cleaned = ai_text.strip()
+            if cleaned.startswith("```"):
+                # Убираем ```text ... ```
+                first_newline = cleaned.find("\n")
+                if first_newline != -1:
+                    cleaned = cleaned[first_newline + 1:]
+                cleaned = cleaned.rstrip("`").strip()
+            post_text = cleaned.strip()
+
+        except Exception as e:
+            logger.warning(f"Не удалось сгенерировать текст поста {i+1}: {e}")
+            post_text = f"# Пост на тему: {topic}\n\n{description}\n\n(Требуется ручная доработка)"
+
+        # --- Генерация картинки ---
+        image_url: Optional[str] = None
+        image_source: Optional[str] = None
+
+        if img_generation_enabled and search_query:
+            img_prompt = (
+                f"Фотография для поста ВКонтакте: {topic}. "
+                "Яркая, реалистичная, без текста на изображении."
+            )
+            try:
+                from generators.image_generator import generate_image
+                from pathlib import Path as _Path
+
+                img_path = generate_image(prompt=img_prompt, save_dir="data/media")
+                # Конвертируем путь (например data/media/uuid.jpg) в URL (/media/uuid.jpg)
+                rel = _Path(img_path).relative_to(_Path.cwd())
+                parts = list(rel.parts)
+                if len(parts) >= 2 and parts[0] == "data":
+                    image_url = "/media/" + "/".join(parts[1:])
+                else:
+                    image_url = f"/media/{rel.name}"
+                image_source = "ai"
+
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    "Пост %s (%s): генерация картинки не удалась: %s",
+                    i + 1, topic, e,
+                )
+
+        # --- Сохранение поста в БД ---
         post = Post(
-            content_plan_id=1,  # Default content plan, может быть обновлено позже
+            content_plan_id=1,
             content_plan_period_id=period_id,
-            post_type=topic_data.get("type", "benefit"),
-            topic=topic_data.get("topic", "Без темы")[:255],
-            text_draft=f"# Черновик поста\n\n{topic_data.get('description', '')}\n\n(Требуется доработка)",
-            text_final=None,
-            image_url=None,
-            image_source=None,
+            post_type=ptype,
+            topic=topic,
+            text_draft=f"# Черновик поста\n\n{description}\n\n(Требуется доработка)",
+            text_final=post_text,
+            image_url=image_url,
+            image_source=image_source,
             status="draft",
-            publish_at=now + timedelta(hours=i*3)  # Распределяем посты по времени
+            publish_at=now + timedelta(hours=i * 3),
         )
 
         db.add(post)
         db.flush()  # получаем post.id до commit
 
-        # Гибридное назначение картинок согласно тарифу (user_upload -> ai ->
-        # web_search). Для черновиков плана доступны web_search и user_upload;
-        # ИИ-генерация остаётся за явным эндпоинтом /api/generate.
-        if web_search_enabled:
-            try:
-                from services.tariff_service import assign_images_to_post
-
-                assign_images_to_post(
-                    db,
-                    post,
-                    tariff_plan,
-                    topic=post.topic or search_query,
-                    replace_existing=False,
+        # Создаём PostImage если есть картинка
+        if image_url:
+            post.images.append(
+                PostImage(
+                    image_url=image_url,
+                    image_source=image_source,
+                    order_index=0,
                 )
-            except Exception as e:  # noqa: BLE001 — без картинки лучше, чем без плана
-                logger.warning(
-                    "Пост %s: гибридное назначение картинок не удалось: %s",
-                    post.id, e,
-                )
+            )
 
         created_posts.append({
             "id": post.id,
             "type": post.post_type,
-            "topic": post.topic
+            "topic": post.topic,
+            "text": (post.text_final or "")[:200],
+            "image_url": post.image_url,
         })
 
-    # Обновляем статус периода
+        logger.info(
+            f"[content_plan_gen] Пост {i+1}/{len(post_topics)}: type={ptype}, "
+            f"topic='{topic[:50]}...', text_len={len(post_text or '')}, "
+            f"image={'✅' if image_url else '❌'}"
+        )
+
+    # Коммитим все посты
     period.status = "active"
     period.updated_at = now
     db.commit()
-    
-    logger.info(f"Создано {len(created_posts)} постов для периода {period_id}")
-    
+
+    logger.info(f"[content_plan_gen] Создано {len(created_posts)} постов для периода {period_id}")
+
     return created_posts
 
 

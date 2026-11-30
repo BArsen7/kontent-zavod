@@ -63,14 +63,14 @@ def parse_allowed_sources(plan: Optional[TariffPlan]) -> List[str]:
 def count_recent_posts(db: Session, user_id: int, days: int) -> int:
     """Считает посты пользователя (все его периоды) за последние ``days`` дней.
 
-    Учитываются посты с publish_at в окне [now - days, now + days] —
-    то есть уже созданные/запланированные на текущий период публикации.
+    FIX: окно [now - days, now] — ранее было [now - days, now + days],
+    что вдвое расширяло лимиты (14 дней вместо 7 для week).
     """
-    from models import ContentPlanPeriod  # локальный импорт против циклов
+    from models import ContentPlanPeriod
 
     now = datetime.now()
     since = now - timedelta(days=days)
-    until = now + timedelta(days=days)
+    # FIX: окно [now - days, now] вместо [now - days, now + days]
 
     return (
         db.query(func.count(Post.id))
@@ -78,9 +78,8 @@ def count_recent_posts(db: Session, user_id: int, days: int) -> int:
         .filter(
             ContentPlanPeriod.user_id == user_id,
             Post.status.in_(["draft", "scheduled", "published"]),
-            # publish_at NULL считаем «скоро» — включаем в подсчёт консервативно
             (
-                (Post.publish_at >= since) & (Post.publish_at <= until)
+                (Post.publish_at >= since) & (Post.publish_at <= now)
             )
             | (Post.publish_at.is_(None)),
         )
@@ -123,16 +122,23 @@ def check_tariff_generation_limits(
         )
 
     plan = get_user_tariff(db, user)
+
+    # Определяем лимиты: из тарифа или по умолчанию
     if plan is None:
-        # Тариф не назначен — ограничения не применяются (например, админ/демо).
-        logger.debug("У пользователя id=%s нет тарифа — лимиты не проверяются", user.id)
-        return {
-            "has_tariff": False,
-            "horizon_days": info["days"],
-            "posts_limit": None,
-            "existing_posts": 0,
-            "expected_posts": expected_posts if expected_posts is not None else info["posts"],
+        default_limits = {
+            "max_plan_horizon_days": 7,
+            "max_posts_per_week": 3,
+            "max_posts_per_month": 10,
+            "max_communities": 1,
+            "allows_images": False,
+            "max_images_per_post": 1,
         }
+        logger.info(
+            "Пользователь id=%s без тарифа — применяются лимиты по умолчанию",
+            user.id,
+        )
+        plan = type('obj', (object,), default_limits)  # type: ignore[call-overload]
+        plan.name = "По умолчанию"
 
     days = info["days"]
     new_posts = expected_posts if expected_posts is not None else info["posts"]
@@ -168,7 +174,7 @@ def check_tariff_generation_limits(
         user.id, plan.name, period_type, existing, new_posts, posts_limit,
     )
     return {
-        "has_tariff": True,
+        "has_tariff": plan.name != "По умолчанию",
         "tariff_name": plan.name,
         "horizon_days": plan.max_plan_horizon_days,
         "posts_limit": posts_limit,

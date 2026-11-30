@@ -190,8 +190,12 @@ async def lifespan(app: FastAPI):
         logger.info("GigaChat credentials не заданы — используются Ollama/Kandinsky из .env")
     
     yield
-    
+
     logger.info("Завершение работы приложения")
+    # FIX: останавливаем планировщик BEFORE закрытия БД
+    from services.scheduler import stop_scheduler
+    stop_scheduler()
+
     if hasattr(app.state, 'community_manager'):
         app.state.community_manager.stop()
 
@@ -207,17 +211,34 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# CORS middleware
+# CORS middleware — конкретные домены, без wildcard (allow_credentials=True
+# несовместим с allow_origins=["*"] по спецификации RFC)
+import os
+
+_ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.getenv("ALLOWED_ORIGINS", "http://localhost:8000").split(",")
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # В продакшене заменить на конкретные домены
+    allow_origins=_ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE"],
     allow_headers=["*"],
 )
 
-# Шаблоны
-templates = Jinja2Templates(directory="web/templates")
+# Шаблоны с включённым autoescape для защиты от XSS
+# Group names и другие данные из VK API могут содержать HTML-теги —
+# Jinja2 должен их экранировать автоматически.
+# Jinja2Templates принимает либо directory, либо env (не оба сразу).
+# Создаём Environment с autoescape, он подхватит шаблоны из directory.
+import jinja2 as _j2
+_templates_env = _j2.Environment(
+    loader=_j2.FileSystemLoader("web/templates"),
+    autoescape=_j2.select_autoescape(["html", "xml"]),
+)
+templates = Jinja2Templates(env=_templates_env)
 
 # FIX: Tailwind Play CDN -> локальный /static/styles.css — раздача статики
 app.mount("/static", StaticFiles(directory="web/static"), name="static")
@@ -234,6 +255,34 @@ app.mount("/media", StaticFiles(directory="data/media"), name="media")
 # (passlib несовместим с bcrypt >= 4.1: вызывает "password cannot be longer than 72 bytes"
 #  и предупреждение "error reading bcrypt version")
 _BCRYPT_MAX_BYTES = 72
+
+# Регулярное выражение для валидации email
+_EMAIL_RE = _re.compile(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$")
+
+
+def _validate_password(password: str) -> Optional[str]:
+    """Возвращает сообщение об ошибке валидации пароля или None если OK.
+
+    FIX: добавлена проверка длины и сложности пароля — ранее любой пароль
+    принимался, включая "a" или "123456". bcrypt обрезает до 72 байт,
+    пользователь с паролем >72 символов получал бы "неверный пароль" при входе.
+    """
+    if len(password) < 8:
+        return "Пароль должен содержать минимум 8 символов"
+    if len(password) > 72:
+        return "Пароль не должен превышать 72 символа"
+    if not any(c.isalpha() for c in password):
+        return "Пароль должен содержать хотя бы одну букву"
+    if not any(c.isdigit() for c in password):
+        return "Пароль должен содержать хотя бы одну цифру"
+    return None
+
+
+def _validate_email(email: str) -> Optional[str]:
+    """Возвращает сообщение об ошибке валидации email или None если OK."""
+    if not _EMAIL_RE.match(email):
+        return "Введите корректный email-адрес"
+    return None
 
 
 def _password_bytes(password: str) -> bytes:
@@ -275,9 +324,18 @@ SESSION_MAX_AGE = 86400 * 7  # 7 дней
 
 
 def authenticated_redirect(response: RedirectResponse, session_id: str) -> RedirectResponse:
-    """Устанавливает cookie с идентификатором сессии на ответ-редирект."""
+    """Устанавливает cookie с идентификатором сессии на ответ-редирект.
+
+    FIX: добавлены secure=True и samesite="Lax" для защиты CSRF и передачи
+    только по HTTPS (в production behind reverse proxy secure=True корректен).
+    """
     response.set_cookie(
-        key=SESSION_COOKIE, value=session_id, httponly=True, max_age=SESSION_MAX_AGE
+        key=SESSION_COOKIE,
+        value=session_id,
+        httponly=True,
+        secure=True,       # ← только HTTPS
+        samesite="Lax",    # ← защита CSRF
+        max_age=SESSION_MAX_AGE,
     )
     return response
 
@@ -309,13 +367,17 @@ def get_current_user(request: Request, db: Session = Depends(get_db)) -> Optiona
 
 
 def require_auth(request: Request, db: Session = Depends(get_db)) -> User:
-    """Требует аутентификацию пользователя."""
+    """Требует аутентификацию пользователя.
+
+    FIX: при блокировке аккаунта возвращает HTTPException(403), а не
+    RedirectResponse — это позволяет middleware и роутам единообразно
+    обрабатывать blocked-состояние без поломки типизации.
+    """
     user = get_current_user(request, db)
     if not user:
         raise HTTPException(status_code=401, detail="Требуется авторизация")
     if getattr(user, "is_blocked", False):
-        # UX: заблокированный аккаунт — редирект на страницу с причиной
-        return RedirectResponse(url="/account-blocked", status_code=302)  # type: ignore[return-value]
+        raise HTTPException(status_code=403, detail="Аккаунт заблокирован")
     if not user.is_active:
         raise HTTPException(status_code=403, detail="Аккаунт деактивирован")
     return user
@@ -1503,6 +1565,15 @@ def register(  # FIX: Event loop unblocked — синхронный роут в�
     db: Session = Depends(get_db)
 ):
     """Регистрирует нового пользователя."""
+    # FIX: валидация email и пароля
+    email_err = _validate_email(email)
+    if email_err:
+        raise HTTPException(status_code=400, detail=email_err)
+
+    password_err = _validate_password(password)
+    if password_err:
+        raise HTTPException(status_code=400, detail=password_err)
+
     # Проверяем, существует ли пользователь с таким email
     existing_user = db.query(User).filter(User.email == email).first()
     if existing_user:
@@ -2363,23 +2434,30 @@ def remove_user_community(  # FIX: Event loop unblocked — синхронный
 
 
 @app.get("/api/communities")
-def get_communities():  # FIX: Event loop unblocked — синхронный роут выполняется в threadpool FastAPI
+def get_communities(  # FIX: Event loop unblocked — синхронный роут выполняется в threadpool FastAPI
+    request: Request,  # ← ДОБАВЛЕН для require_auth
+    db: Session = Depends(get_db),
+    user: User = Depends(require_auth),  # ← ДОБАВЛЕН require_auth
+):
     """Возвращает список всех зарегистрированных сообществ."""
     if not hasattr(app.state, 'community_manager'):
         return {"communities": [], "error": "CommunityManager ещё не инициализирован"}
-    
+
     communities = app.state.community_manager.get_community_list()
     return {"communities": communities}
 
 
 @app.post("/api/communities/register")
 def register_community(  # FIX: Event loop unblocked — синхронный роут выполняется в threadpool FastAPI
-    token: str,
-    group_id: int,
+    request: Request,  # ← ДОБАВЛЕН для require_auth
+    token: str = Form(...),
+    group_id: int = Form(...),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_auth),  # ← ДОБАВЛЕН require_auth
 ) -> Dict[str, Any]:
     """
     Регистрирует новое сообщество для управления.
-    
+
     Args:
         token: Токен доступа сообщества VK API.
         group_id: ID группы VK.
@@ -2412,10 +2490,14 @@ def register_community(  # FIX: Event loop unblocked — синхронный р
 
 @app.delete("/api/communities/{group_id}")
 def unregister_community(  # FIX: Event loop unblocked — синхронный роут выполняется в threadpool FastAPI
-    group_id: int) -> Dict[str, Any]:
+    request: Request,  # ← ДОБАВЛЕН для require_auth
+    group_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_auth),  # ← ДОБАВЛЕН require_auth
+) -> Dict[str, Any]:
     """
     Удаляет сообщество из управления.
-    
+
     Args:
         group_id: ID группы для удаления.
     """
@@ -3097,10 +3179,13 @@ async def send_chat_message(
     # Генерируем ответ ИИ
     # FIX: Event loop unblocked — синхронный вызов ИИ (requests.post внутри)
     # вынесён в поток через asyncio.to_thread, event loop не блокируется.
-    ai_response_text = await asyncio.to_thread(
+    ai_response_raw = await asyncio.to_thread(
         generate_ai_response, db, period_id, message, user.id
     )
-    
+    # FIX (баг "[object object]"): generate_ai_response возвращает dict
+    # {"text": ..., "buttons": [...]}, а фронтенд ожидает строку в ai_response.
+    ai_response_text = ai_response_raw["text"] if isinstance(ai_response_raw, dict) else ai_response_raw
+
     return {
         "success": True,
         "user_message": message,

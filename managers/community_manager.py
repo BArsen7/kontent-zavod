@@ -283,102 +283,33 @@ class CommunityManager:
     ) -> dict:
         """
         Публикует пост в конкретном сообществе.
-        
+
+        FIX: использует единый VKPublisher (publishers/vk_publisher.py)
+        вместо дублирующейся логики загрузки фото и wall.post.
+
         Args:
             group_id: ID группы для публикации.
             post_data: Данные поста (text, image_path).
-            
+
         Returns:
             Результат публикации.
         """
-        vk = self._get_vk_api(group_id)
-        if not vk:
+        if group_id not in self._vk_sessions:
+            logger.error(f"Сообщество {group_id} не найдено")
             return {
                 "success": False,
                 "error": f"Сообщество {group_id} не найдено"
             }
-        
-        try:
-            text = post_data.get("text", "")
-            image_path = post_data.get("image_path")
-            
-            if not text:
-                return {
-                    "success": False,
-                    "error": "Текст поста обязателен"
-                }
-            
-            attachments = []
 
-            # Загрузка изображения если есть (фото публикуется на стену группы)
-            if image_path:
-                from vk_api.upload import VkUpload
-                upload = VkUpload(self._vk_sessions[group_id])
+        # FIX: используем VKPublisher вместо дублирующейся логики
+        from publishers.vk_publisher import VKPublisher
 
-                try:
-                    uploaded = with_retry(
-                        upload.photo_wall,
-                        photo=image_path,
-                        group_id=group_id,
-                        scope=f"photo_wall(g={group_id})",
-                    )
+        publisher = VKPublisher(
+            token=self._communities[group_id].access_token,
+            group_id=group_id
+        )
+        return publisher.publish(post_data)
 
-                    if uploaded and len(uploaded) > 0:
-                        photo = uploaded[0]
-                        owner_id = photo.get('owner_id')  # для групп уже отрицательный
-                        photo_id = photo.get('id')
-                        # Формат по спецификации VK API 5.199: "photo-{abs(owner_id)}_{photo_id}"
-                        attachment = format_photo_attachment(owner_id, photo_id)
-                        attachments.append(attachment)
-                except ApiError as e:
-                    describe_api_error(e, scope=f"photo upload g={group_id}")
-                    logger.warning(f"Не удалось загрузить фото, публикую текст: {e}")
-                except Exception as e:
-                    logger.warning(f"Не удалось загрузить фото: {e}")
-
-            # Публикация на стене.
-            # owner_id для групп всегда отрицательный: -abs(group_id).
-            post_params: Dict[str, Any] = {
-                "owner_id": owner_id_for_group(group_id),
-                "message": text,
-            }
-
-            if attachments:
-                post_params["attachments"] = ",".join(attachments)
-
-            response = with_retry(
-                vk.wall.post,
-                scope=f"wall.post(g={group_id})",
-                **post_params,
-            )
-            post_id = response.get("post_id")
-
-            if post_id:
-                return {
-                    "success": True,
-                    "post_id": post_id,
-                    "group_id": group_id,
-                    "url": f"https://vk.com/wall{owner_id_for_group(group_id)}_{post_id}"
-                }
-            else:
-                return {
-                    "success": False,
-                    "error": "VK API не вернул post_id"
-                }
-
-        except ApiError as e:
-            error_msg = describe_api_error(e, scope=f"publish(g={group_id})")
-            return {
-                "success": False,
-                "error": error_msg
-            }
-        except Exception as e:
-            logger.error(f"Ошибка публикации в сообщество {group_id}: {e}")
-            return {
-                "success": False,
-                "error": str(e)
-            }
-    
     def _start_community_listener(self, group_id: int):
         """
         Запускает прослушивание событий для конкретного сообщества.

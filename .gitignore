@@ -1,2 +1,43 @@
 __pycache__/
 *.pyc
+*.pyo
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# Database
+data/*.db
+data/*.sqlite
+data/*.sqlite3
+
+# Media
+data/media/
+
+# Virtual environment
+venv/
+.venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Logs
+logs/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Build
+*.egg-info/
+build/
+dist/
+
+# Tests
+.pytest_cache/
+coverage.xml

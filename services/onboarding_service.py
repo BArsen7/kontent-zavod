@@ -25,6 +25,7 @@ import json
 import logging
 import re
 import threading
+import time
 import uuid
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -255,14 +256,30 @@ def new_onboarding_state(user_id: int) -> Dict[str, Any]:
 class OnboardingStateStore:
     """In-memory хранилище состояний диалога консьержа (ключ — user_id).
 
-    Диалог онбординга короткоживущий, поэтому БД не используется; при
-    перезапуске процесса пользователь просто начинает заново.
+    FIX: добавлен TTL-кэш (30 минут) — состояния завершённых или
+    неактивных диалогов автоматически удаляются, предотвращая утечку памяти.
+    При перезапуске процесса пользователь начинает онбординг заново.
     """
 
     def __init__(self) -> None:
         self._states: Dict[int, Dict[str, Any]] = {}
+        self._last_access: Dict[int, float] = {}  # user_id -> timestamp
+        self._ttl_seconds = 30 * 60  # 30 минут
+
+    def _cleanup_expired(self) -> None:
+        """Удаляет просроченные состояния."""
+        now = time.time()
+        expired = [
+            uid for uid, last in self._last_access.items()
+            if now - last > self._ttl_seconds
+        ]
+        for uid in expired:
+            self._states.pop(uid, None)
+            self._last_access.pop(uid, None)
 
     def get(self, user_id: int) -> Optional[Dict[str, Any]]:
+        self._last_access[user_id] = time.time()
+        self._cleanup_expired()
         return self._states.get(user_id)
 
     def ensure(self, user_id: int) -> Dict[str, Any]:
@@ -270,12 +287,16 @@ class OnboardingStateStore:
         if state is None:
             state = new_onboarding_state(user_id)
             self._states[user_id] = state
+        self._last_access[user_id] = time.time()
+        self._cleanup_expired()
         return state
 
     def reset(self, user_id: int) -> None:
         self._states.pop(user_id, None)
+        self._last_access.pop(user_id, None)
 
     def append(self, user_id: int, role: str, content: str) -> None:
+        self._cleanup_expired()
         state = self.ensure(user_id)
         state["messages"].append({"role": role, "content": content})
 

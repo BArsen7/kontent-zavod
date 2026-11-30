@@ -1,0 +1,19 @@
+# --- pytest ---
+[tool.pytest.ini_options]
+testpaths = ["."]
+pythonpath = ["."]
+addopts = "-v --tb=short"
+
+# --- ruff ---
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+select = ["E", "F", "W", "I", "N", "B", "BLE", "FLY"]
+ignore = ["E501"]
+
+[tool.ruff.lint]
+# Игнорируем слишком длинные строки — комментарии и docstrings часто длиннее 120 символов
+# per-line-ignored is handled via ruff: noqa
+
+[tool.ruff.lint.isort]
+known-first-party = ["models", "config", "database", "app"]

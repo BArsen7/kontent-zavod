@@ -1,34 +1,28 @@
 # --- Core web framework ---
-fastapi
-uvicorn[standard]
+fastapi==0.115.0
+uvicorn[standard]==0.30.0
 
 # --- Templating & static files ---
-jinja2
-python-multipart
+jinja2==3.1.4
+python-multipart==0.0.12
 
 # --- Settings / env ---
-pydantic
-pydantic-settings
-python-dotenv
+pydantic==2.9.0
+pydantic-settings==2.5.0
+python-dotenv==1.0.1
 
 # --- Database (SQLite) ---
-sqlalchemy
+sqlalchemy==2.0.36
 
 # --- HTTP clients ---
-# requests (синхронный): Ollama, Kandinsky/FusionBrain и клиент GigaChat API
-# (services/gigachat_client.py).
-# httpx (асинхронный, обязателен): сервис поиска изображений в интернете
-# (services/image_search_service.py, httpx.AsyncClient — SerpApi / mock-режим).
-# Без httpx запуск падает с ModuleNotFoundError при импорте app.py.
-requests
-urllib3
-httpx>=0.24
+requests==2.32.3
+httpx>=0.24,<0.28
 
 # --- Background scheduler ---
-apscheduler
+apscheduler==3.10.4
 
 # --- VK API ---
-vk-api>=11.9.9
+vk-api==11.9.9
 
 # --- Password hashing ---
-bcrypt
+bcrypt==4.2.0

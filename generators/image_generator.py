@@ -22,6 +22,8 @@ import requests
 
 from config import settings
 from services.gigachat_client import is_gigachat_configured
+# FIX: используем единый сервис AI-настроек
+from services.ai_config import get_ai_settings, get_image_provider, get_gigachat_image_model
 
 logger = logging.getLogger(__name__)
 
@@ -252,37 +254,9 @@ def generate_kandinsky(
 
 
 def _load_dynamic_image_config() -> dict:
-    """Читает настройки изображений из SystemSetting (без импорта app.py)."""
-    try:
-        from database import SessionLocal, init_db
-        from models import SystemSetting
-
-        db = SessionLocal()
-        try:
-            rows = db.query(SystemSetting).all()
-            return {r.key: r.value for r in rows}
-        except Exception as e:  # noqa: BLE001
-            # FIX: см. аналогичный фикс в text_generator — при «no such table»
-            # пытаемся выполнить миграции и прочитать настройки повторно,
-            # иначе провайдер изображений из админ-панели молча игнорируется.
-            logger.warning(
-                f"Не удалось прочитать SystemSetting ({type(e).__name__}: {e}) — "
-                "пробую выполнить миграции БД и повторить чтение настроек"
-            )
-            db.rollback()
-            try:
-                init_db()
-                rows = db.query(SystemSetting).all()
-                return {r.key: r.value for r in rows}
-            except Exception as e2:  # noqa: BLE001
-                logger.error(f"Повторное чтение SystemSetting не удалось: {e2}")
-                db.rollback()
-                return {}
-        finally:
-            db.close()
-    except Exception as e:
-        logger.warning(f"Не удалось подключиться к БД для чтения SystemSetting: {e}")
-        return {}
+    """FIX: удалена дублирующаяся логика — теперь используется
+    services.ai_config.get_ai_settings()."""
+    return get_ai_settings()
 
 
 def generate_image(
@@ -292,11 +266,11 @@ def generate_image(
     """
     Единая точка входа генерации изображений с выбором провайдера.
 
-    Провайдер берётся из таблицы SystemSetting (ключ image_provider):
-      - "gigachat"  -> облачный GigaChat API (основной метод):
-                       chat/completions + function_call -> /files/{id}/content;
-      - "kandinsky" -> Kandinsky (FusionBrain API);
-      - пусто/неизвестно -> GigaChat, если креды настроены; иначе Kandinsky.
+    FIX: использует unified AI config (services/ai_config.py).
+    Провайдер берётся из кэшированных настроек (image_provider):
+      - "gigachat"  -> облачный GigaChat API (основной метод)
+      - "kandinsky" -> Kandinsky (FusionBrain API)
+      - пусто       -> GigaChat если креды настроены; иначе Kandinsky
 
     Args:
         prompt: Текстовое описание изображения.
@@ -305,23 +279,19 @@ def generate_image(
     Returns:
         Локальный путь к сохранённому файлу.
     """
-    cfg = _load_dynamic_image_config()
-    provider = (cfg.get("image_provider") or "").strip().lower()
+    provider = get_image_provider()
 
     if provider == "gigachat":
-        logger.info("Генерация изображения через GigaChat (настройка из админ-панели)")
-        # FIX: раньше сюда передавался cfg["gigachat_text_model"] — имя ТЕКСТОВОЙ
-        # модели (GigaChat-Pro). Для рисования у него нет права image_gen, и API
-        # возвращал ошибку/пустой ответ. Модель изображений — отдельная настройка
-        # gigachat_image_model (по умолчанию "GigaChat").
+        logger.info("Генерация изображения через GigaChat (унифицированная AI-конфигурация)")
+        img_model = get_gigachat_image_model()
         return generate_image_gigachat(
             prompt=prompt,
             save_dir=save_dir,
-            model=cfg.get("gigachat_image_model", ""),
+            model=img_model or "",
         )
 
     if provider == "kandinsky":
-        logger.info("Генерация изображения через Kandinsky (настройка из админ-панели)")
+        logger.info("Генерация изображения через Kandinsky (унифицированная AI-конфигурация)")
         return generate_kandinsky(
             prompt=prompt,
             api_key=settings.effective_gigachat_client_id,
@@ -329,8 +299,7 @@ def generate_image(
             save_dir=save_dir,
         )
 
-    # Fallback: GigaChat как основной метод, если креды настроены;
-    # иначе — историческое поведение (Kandinsky).
+    # Fallback: GigaChat как основной метод, если креды настроены
     if is_gigachat_configured():
         logger.info("Генерация изображения через GigaChat (провайдер по умолчанию)")
         return generate_image_gigachat(prompt=prompt, save_dir=save_dir)

@@ -1,6 +1,6 @@
 import logging
 import random
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Any, Optional
 from sqlalchemy.orm import Session
 
@@ -21,55 +21,12 @@ from config import settings
 logger = logging.getLogger(__name__)
 
 
-def _default_use_local(db: Session) -> bool:
-    """True — локальный Ollama; False — облачный провайдер (cloud/gigachat).
-
-    FIX: раньше при ошибке чтения (например, «no such table: system_settings»)
-    функция молча возвращала True, и генерация пака уходила в локальную Ollama,
-    даже когда в админ-панели выбран GigaChat. Теперь перед fallback выполняется
-    попытка починить схему БД (init_db создаёт/migrит таблицу system_settings),
-    после чего чтение повторяется один раз.
-    """
-    for attempt in (1, 2):
-        try:
-            row = db.query(SystemSetting).filter(SystemSetting.key == "ai_provider").first()
-            provider = (row.value or "").strip().lower() if row else ""
-            if row is None:
-                # FIX: настройки ai_provider вообще нет в БД (например, сохранена
-                # только генерация изображений) — облачный провайдер выбирается
-                # автоматически по настроенным кредам GigaChat, иначе пак молча
-                # генерировался локальной Ollama.
-                from services.gigachat_client import is_gigachat_configured
-                provider = "gigachat" if is_gigachat_configured() else "ollama"
-            return provider not in ("cloud", "gigachat")
-        except Exception as e:  # noqa: BLE001
-            # FIX: при битой/отсутствующей таблице system_settings обязательно
-            # откатываем сессию — иначе все последующие запросы в ней упадут,
-            # и генерация пакета молча деградирует до локальной модели.
-            logger.warning(
-                f"Не удалось прочитать ai_provider ({type(e).__name__}: {e})"
-                + (" — пробую восстановить схему БД и повторить чтение..."
-                   if attempt == 1 else " — fallback на локальную модель.")
-            )
-            try:
-                db.rollback()
-            except Exception:  # noqa: BLE001
-                pass
-            if attempt == 1:
-                try:
-                    from database import init_db
-                    init_db()
-                    continue
-                except Exception as e2:  # noqa: BLE001
-                    logger.error(f"Восстановление схемы БД не удалось: {e2}")
-            return True
-    return True
-
+# FIX: объединённая логика AI-настроек вынесена в services/ai_config.py
+from services.ai_config import use_local_provider, get_ai_settings
 
 
 def _to_web_media_path(image_path):
-    """FIX (UX): data/media смонтирован в FastAPI как /media — переводим
-    локальный путь файла в веб-путь, чтобы картинка отображалась в UI."""
+    """FIX: перенесён в services/tariff_service.py — здесь для обратной совместимости."""
     if not image_path:
         return image_path
     p = str(image_path).replace("\\", "/")
@@ -348,25 +305,39 @@ def generate_weekly_pack(
         logger.info(f"Используем существующий контент-план ID: {content_plan.id}")
 
     # FIX (UX): привязка постов к периоду контент-плана пользователя.
-    # Без ContentPlanPeriod посты остаются «сиротами» и не отображаются в
-    # списке /api/posts (фильтр по ContentPlanPeriod.user_id == current_user.id).
+    # Раньше каждый вызов createвал новый ContentPlanPeriod, что приводило
+    # к росту записей и путанице в UI. Теперь: если уже есть активный период
+    # для этого пользователя и типа — переиспользуем его, иначе создаём новый.
     period_id: Optional[int] = None
     if user_id is not None:
         try:
-            plan_period = ContentPlanPeriod(
-                user_id=user_id,
-                period_type=period_type,
-                start_date=now,
-                end_date=now + timedelta(days=days),
-                status="draft",
-                title=f"Автопак: {niche} ({period_type})",
-                created_at=now,
-            )
-            db.add(plan_period)
-            db.commit()
-            db.refresh(plan_period)
-            period_id = plan_period.id
-            logger.info(f"Создан период контент-плана id={period_id} для user_id={user_id}")
+            now_utc = datetime.now(timezone.utc)
+            # Проверяем, есть ли активный период для этого пользователя и типа
+            existing_period = db.query(ContentPlanPeriod).filter(
+                ContentPlanPeriod.user_id == user_id,
+                ContentPlanPeriod.period_type == period_type,
+                ContentPlanPeriod.status.in_(["draft", "active"]),
+                ContentPlanPeriod.end_date > now_utc,
+            ).order_by(ContentPlanPeriod.created_at.desc()).first()
+
+            if existing_period:
+                period_id = existing_period.id
+                logger.info(f"Переиспользуем существующий период id={period_id}")
+            else:
+                plan_period = ContentPlanPeriod(
+                    user_id=user_id,
+                    period_type=period_type,
+                    start_date=now_utc,
+                    end_date=now_utc + timedelta(days=days),
+                    status="draft",
+                    title=f"Автопак: {niche} ({period_type})",
+                    created_at=now_utc,
+                )
+                db.add(plan_period)
+                db.commit()
+                db.refresh(plan_period)
+                period_id = plan_period.id
+                logger.info(f"Создан период контент-плана id={period_id} для user_id={user_id}")
         except Exception as e:  # noqa: BLE001
             logger.error(f"Не удалось создать ContentPlanPeriod: {e}")
             db.rollback()
@@ -407,12 +378,12 @@ def generate_weekly_pack(
             
             # Генерируем текст
             logger.info("Генерация текста...")
-            # Провайдер выбирается по системной настройке ai_provider
-            # (ollama | cloud | gigachat); fallback — локальная Ollama.
+            # FIX: используем unified AI config (services/ai_config.py)
+            # вместо дублирующейся _default_use_local(db)
             text_content = generate_text(
                 prompt=full_user_prompt,
                 system_prompt=system_prompt,
-                use_local=_default_use_local(db)
+                use_local=use_local_provider()
             )
             
             # Генерируем изображение
